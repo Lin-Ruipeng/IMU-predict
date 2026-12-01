@@ -382,6 +382,72 @@ def test_run_reports_elliptic_stopband_at_or_above_nyquist(
     assert "Nyquist frequency 8 Hz" in stderr
 
 
+@pytest.mark.parametrize("family", ["butterworth", "elliptic"])
+def test_run_filters_original_gyro_before_integrating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, family: str
+) -> None:
+    repository = _make_repository(tmp_path)
+    gyro = repository / "data/session/samplegyro.csv"
+    gyro.parent.mkdir(parents=True)
+    sample_rate = 128
+    elapsed = np.arange(129) / sample_rate
+    rate = np.column_stack(
+        [
+            np.where(elapsed[:-1] < 0.5, 0.2, -0.1),
+            np.full(sample_rate, 0.3),
+            0.2 + np.sin(2 * np.pi * 12 * elapsed[:-1]),
+        ]
+    )
+    with gyro.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["x", "y", "z", "timestamp"])
+        writer.writerows([*row, index * 7_812_500] for index, row in enumerate(rate))
+    monkeypatch.chdir(repository)
+    assert main(["preprocess", "--input-dir", "data/session"]) == 0
+
+    assert (
+        main(
+            [
+                "extrema",
+                "run",
+                "--run-name",
+                family,
+                "--input-paths",
+                "outputs/preprocessing/session/sampleintegrated_angle.csv",
+                "--filter-family",
+                family,
+                "--filter-raw-gyro",
+                "--cutoff-frequencies-hz",
+                "4",
+            ]
+        )
+        == 0
+    )
+
+    run = repository / "outputs/angle_extrema/runs" / family
+    config = json.loads((run / "analysis_config.json").read_text())
+    spec = json.loads((run / "extrema_results.json").read_text())["filter"]
+    assert config["filter_raw_gyro"] is True
+    assert spec["input"] == "raw_gyro"
+    assert spec["filtered_signal"] == "angular_velocity"
+    sos = (
+        signal.butter(4, 4, fs=sample_rate, output="sos")
+        if family == "butterworth"
+        else signal.ellip(7, 0.1, 60, 4, fs=sample_rate, output="sos")
+    )
+    zi = signal.sosfilt_zi(sos)[:, :, None] * rate[0]
+    filtered_rate, _ = signal.sosfilt(sos, rate, axis=0, zi=zi)
+    expected = np.vstack(
+        [np.zeros(3), np.cumsum(np.rad2deg(filtered_rate) / sample_rate, axis=0)]
+    )
+    filtered = np.loadtxt(
+        run / "sources/session/sampleintegrated_angle/filtered/lowpass_4hz.csv",
+        delimiter=",",
+    )
+    np.testing.assert_array_equal(filtered[:, 3], elapsed)
+    np.testing.assert_allclose(filtered[:, :3], expected, atol=1e-12)
+
+
 def test_run_plots_every_violating_window_for_explicitly_selected_sources(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -505,6 +571,7 @@ def test_named_run_arguments_save_the_same_complete_configuration(
         "upper_bound_deg": 1.0,
         "cutoff_frequencies_hz": [],
         "filter_family": "butterworth",
+        "filter_raw_gyro": False,
         "violation_plot_input_paths": [],
         "save_filtered_csv": True,
         "allow_external_input": False,
@@ -523,6 +590,10 @@ def test_named_run_arguments_save_the_same_complete_configuration(
         (
             {"run_name": "x", "input_paths": ["x"], "filter_family": False},
             "filter_family",
+        ),
+        (
+            {"run_name": "x", "input_paths": ["x"], "filter_raw_gyro": "true"},
+            "filter_raw_gyro",
         ),
         (
             {"run_name": "x", "input_paths": ["x"], "force": "yes"},

@@ -191,8 +191,18 @@ def test_compare_violations_uses_only_target_windows_and_reports_partial_coverag
     assert "SUMMARY: processed=1 target_windows=1 plots=1 failed=0 warnings=1" in stderr
 
 
-def test_prepare_window_rebases_full_and_partial_curves_to_their_first_point() -> None:
-    elapsed = np.arange(0.0, 1.1, 0.1)
+@pytest.mark.parametrize(
+    ("start_row", "shift", "start", "end", "status"),
+    [
+        (0, 0.125, 0.125, 0.875, "partial"),
+        (8, -0.25, 1.0, 1.75, "partial"),
+        (0, -0.0625, 0.0, 0.875, "full"),
+    ],
+)
+def test_prepare_window_uses_zero_origin_on_a_shared_time_grid(
+    start_row: int, shift: float, start: float, end: float, status: str
+) -> None:
+    elapsed = np.arange(0.0, 2.125, 0.125)
     target = np.column_stack([elapsed, 2.0 * elapsed, -elapsed, elapsed])
     comparator = np.column_stack(
         [10.0 + elapsed, 20.0 + 2.0 * elapsed, 30.0 - elapsed, elapsed]
@@ -201,16 +211,26 @@ def test_prepare_window_rebases_full_and_partial_curves_to_their_first_point() -
     prepared = _prepare_window(
         target,
         comparator,
-        start_row=0,
-        end_elapsed_s_exclusive=1.0,
-        shift_s=0.1,
+        start_row=start_row,
+        end_elapsed_s_exclusive=elapsed[start_row] + 1.0,
+        shift_s=shift,
     )
 
-    assert prepared.target_time_s[0] == 0.0
-    assert prepared.target_angles_deg[0] == pytest.approx([0.0, 0.0, 0.0])
-    assert prepared.comparator_time_s[0] == pytest.approx(0.1)
-    assert prepared.comparator_angles_deg[0] == pytest.approx([0.0, 0.0, 0.0])
-    assert prepared.coverage_status == "partial"
+    np.testing.assert_array_equal(
+        prepared.time_s, np.arange(0, end - start + 0.125, 0.125)
+    )
+    np.testing.assert_array_equal(prepared.target_angles_deg[0], [0, 0, 0])
+    np.testing.assert_array_equal(prepared.comparator_angles_deg[0], [0, 0, 0])
+    np.testing.assert_allclose(
+        prepared.target_angles_deg, prepared.comparator_angles_deg
+    )
+    offset = start - elapsed[start_row]
+    np.testing.assert_allclose(
+        prepared.target_anchor_offset_deg, [offset, 2 * offset, -offset]
+    )
+    assert prepared.plotted_target_start_s == start
+    assert prepared.plotted_target_end_s == end
+    assert prepared.coverage_status == status
 
 
 def test_compare_violations_accepts_a_complete_json_configuration(

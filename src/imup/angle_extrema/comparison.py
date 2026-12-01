@@ -20,8 +20,10 @@ from imup.angle_extrema.core import AngleExtremaError, read_json_object
 from imup.angle_extrema.filtering import (
     DEFAULT_FILTER_FAMILY,
     comparison_reference_label,
+    filter_input,
     filter_specification,
     read_filter_family,
+    read_filter_raw_gyro,
 )
 from imup.preprocessing import find_repository_root
 
@@ -94,6 +96,17 @@ class ComparisonRunResult:
 class _AngleData:
     rows: FloatArray
     sample_interval_s: float
+
+
+@dataclass(frozen=True)
+class _Shift:
+    source_file: str
+    comparator: str
+    target: str
+    shift_s: float
+    shift_ms: float
+    action: str
+    correlation: float
 
 
 @dataclass(frozen=True)
@@ -201,7 +214,12 @@ def run_angle_comparison(
         analysis_config.get("filter_family", DEFAULT_FILTER_FAMILY),
         path=analysis_config_path,
     )
-    target_label = comparison_reference_label(filter_family, config.target_cutoff_hz)
+    filter_raw_gyro = read_filter_raw_gyro(
+        analysis_config.get("filter_raw_gyro", False), path=analysis_config_path
+    )
+    target_label = comparison_reference_label(
+        filter_family, config.target_cutoff_hz, filter_raw_gyro=filter_raw_gyro
+    )
     sources = _analysis_sources(analysis_config_path, analysis_config, root)
     if not sources:
         raise AngleExtremaError(
@@ -360,11 +378,14 @@ def run_angle_comparison(
                 temporary_dir / "absolute_error_summary.csv",
                 absolute_error_summary,
             )
-        _write_readme(temporary_dir / "README.md", config, filter_family)
+        _write_readme(
+            temporary_dir / "README.md", config, filter_family, filter_raw_gyro
+        )
         _write_json(
             temporary_dir / "comparison_results.json",
             {
                 "status": "failed" if failures else "succeeded",
+                "filter_input": filter_input(filter_family, filter_raw_gyro),
                 "processed_sources": processed_sources,
                 "comparisons": len(records),
                 "failures": [
@@ -791,6 +812,69 @@ def _normalized_config(config: ComparisonConfig) -> dict[str, object]:
     }
 
 
+def _read_shifts(path: Path, target_variant: str) -> list[_Shift]:
+    shifts: list[_Shift] = []
+    try:
+        with path.open(encoding="utf-8", newline="") as csv_file:
+            reader = csv.DictReader(csv_file)
+            required = {
+                "source_file",
+                "comparator",
+                "target",
+                "estimated_shift_s",
+                "estimated_shift_ms",
+                "shift_action",
+                "correlation",
+            }
+            if reader.fieldnames is None or required - set(reader.fieldnames):
+                raise AngleExtremaError(
+                    "delay compensation CSV is missing required columns", path=path
+                )
+            for line_number, row in enumerate(reader, start=2):
+                try:
+                    shift_s = float(row["estimated_shift_s"])
+                    shift_ms = float(row["estimated_shift_ms"])
+                    correlation = float(row["correlation"])
+                except (TypeError, ValueError) as error:
+                    raise AngleExtremaError(
+                        f"delay compensation line {line_number} has invalid numbers",
+                        path=path,
+                    ) from error
+                source_file = row["source_file"]
+                comparator = row["comparator"]
+                target = row["target"]
+                action = row["shift_action"]
+                if (
+                    not source_file
+                    or not comparator
+                    or target != target_variant
+                    or action not in {"delay", "advance", "none"}
+                    or not all(
+                        math.isfinite(value)
+                        for value in (shift_s, shift_ms, correlation)
+                    )
+                ):
+                    raise AngleExtremaError(
+                        f"delay compensation line {line_number} is invalid", path=path
+                    )
+                shifts.append(
+                    _Shift(
+                        source_file=source_file,
+                        comparator=comparator,
+                        target=target,
+                        shift_s=shift_s,
+                        shift_ms=shift_ms,
+                        action=action,
+                        correlation=correlation,
+                    )
+                )
+    except (OSError, UnicodeDecodeError, csv.Error) as error:
+        raise AngleExtremaError(
+            f"could not read delay compensation CSV: {error}", path=path
+        ) from error
+    return shifts
+
+
 def _write_compensation_csv(
     destination: Path,
     records: list[dict[str, object]],
@@ -893,7 +977,10 @@ def _write_absolute_error_summary_csv(
 
 
 def _write_readme(
-    destination: Path, config: ComparisonConfig, filter_family: str
+    destination: Path,
+    config: ComparisonConfig,
+    filter_family: str,
+    filter_raw_gyro: bool,
 ) -> None:
     error_ecdf = ""
     if config.error_ecdf:
@@ -910,11 +997,17 @@ def _write_readme(
             "inverse-ECDF p50/p90/p95/p99 and maximum errors."
             f"{guides}"
         )
-    spec = filter_specification(filter_family, (config.target_cutoff_hz,))
+    spec = filter_specification(
+        filter_family, (config.target_cutoff_hz,), filter_raw_gyro=filter_raw_gyro
+    )
     filtered_signal = str(spec["filtered_signal"]).replace("_", " ")
+    if filter_raw_gyro:
+        filtered_signal = "raw gyroscope angular velocity before integration"
+    label = comparison_reference_label(
+        filter_family, config.target_cutoff_hz, filter_raw_gyro=filter_raw_gyro
+    )
     reference = (
-        f"{comparison_reference_label(filter_family, config.target_cutoff_hz)}, "
-        f"order {spec['order']}, causal filtering of {filtered_signal}."
+        f"{label}, order {spec['order']}, causal filtering of {filtered_signal}."
     )
     if filter_family == "elliptic":
         reference += (

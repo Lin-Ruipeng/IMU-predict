@@ -23,7 +23,9 @@ from imup.angle_extrema.comparison import (
     _cutoff_slug,
     _display_path,
     _read_angle_data,
+    _read_shifts,
     _require_shared_time_axis,
+    _Shift,
     _source_output_dir,
     _variant_label,
     load_comparison_config,
@@ -37,6 +39,7 @@ from imup.angle_extrema.filtering import (
     DEFAULT_FILTER_FAMILY,
     comparison_reference_label,
     read_filter_family,
+    read_filter_raw_gyro,
 )
 from imup.preprocessing import find_repository_root
 
@@ -93,26 +96,17 @@ class _TargetWindow:
 
 
 @dataclass(frozen=True)
-class _Shift:
-    source_file: str
-    comparator: str
-    target: str
-    shift_s: float
-    shift_ms: float
-    action: str
-    correlation: float
-
-
-@dataclass(frozen=True)
 class _PreparedWindow:
-    target_time_s: FloatArray
+    time_s: FloatArray
     target_angles_deg: FloatArray
-    comparator_time_s: FloatArray
     comparator_angles_deg: FloatArray
+    target_anchor_offset_deg: FloatArray
     requested_query_start_s: float
     requested_query_end_s_exclusive: float
     plotted_query_start_s: float
     plotted_query_end_s: float
+    plotted_target_start_s: float
+    plotted_target_end_s: float
     coverage_status: str
     coverage_fraction: float
 
@@ -270,7 +264,11 @@ def _run_window_comparison(
         path=analysis_config_path,
     )
     target_label = comparison_reference_label(
-        filter_family, comparison_config.target_cutoff_hz
+        filter_family,
+        comparison_config.target_cutoff_hz,
+        filter_raw_gyro=read_filter_raw_gyro(
+            analysis_config.get("filter_raw_gyro", False), path=analysis_config_path
+        ),
     )
     lower_bound = _number(analysis_config, "lower_bound_deg", analysis_config_path)
     upper_bound = _number(analysis_config, "upper_bound_deg", analysis_config_path)
@@ -531,8 +529,8 @@ def _render_job(job: _RenderJob) -> _RenderResult:
                 ViolationComparisonDiagnostic(
                     path=final_plot_path,
                     message=(
-                        "PARTIAL_COVERAGE: delay compensation leaves part of the "
-                        "target window without comparator data"
+                        "PARTIAL_COVERAGE: both curves are limited to the common "
+                        "samples after delay compensation"
                     ),
                 )
             )
@@ -564,7 +562,7 @@ def _prepare_window(
     shift_s: float,
     end_row: int | None = None,
 ) -> _PreparedWindow:
-    """Extract, align and independently rebase one target/comparator window."""
+    """Align a window and rebase both curves at the first common sample."""
     if start_row < 0 or start_row >= target_rows.shape[0]:
         raise AngleExtremaError("target violation start_row is outside the signal")
     start_elapsed_s = float(target_rows[start_row, 3])
@@ -577,18 +575,18 @@ def _prepare_window(
     if end_row - start_row < minimum_rows:
         raise AngleExtremaError("target violation window has fewer than two rows")
     target_window = target_rows[start_row:end_row]
-    target_time = target_window[:, 3] - start_elapsed_s
-    target_angles = target_window[:, :3] - target_window[0, :3]
     query_time = target_window[:, 3] - shift_s
     valid = (query_time >= comparator_rows[0, 3]) & (
         query_time <= comparator_rows[-1, 3]
     )
-    if np.count_nonzero(valid) < minimum_rows:
+    common_count = np.count_nonzero(valid)
+    if common_count < minimum_rows:
         raise AngleExtremaError(
             f"delay compensation leaves fewer than {minimum_rows} "
             "comparator rows in the window"
         )
     valid_query = query_time[valid]
+    common_target = target_window[valid]
     comparator_angles = np.column_stack(
         [
             np.interp(
@@ -601,16 +599,18 @@ def _prepare_window(
     )
     comparator_angles -= comparator_angles[0]
     return _PreparedWindow(
-        target_time_s=target_time,
-        target_angles_deg=target_angles,
-        comparator_time_s=target_time[valid],
+        time_s=common_target[:, 3] - common_target[0, 3],
+        target_angles_deg=common_target[:, :3] - common_target[0, :3],
         comparator_angles_deg=comparator_angles,
+        target_anchor_offset_deg=common_target[0, :3] - target_window[0, :3],
         requested_query_start_s=start_elapsed_s - shift_s,
         requested_query_end_s_exclusive=end_elapsed_s_exclusive - shift_s,
         plotted_query_start_s=float(valid_query[0]),
         plotted_query_end_s=float(valid_query[-1]),
-        coverage_status="full" if bool(np.all(valid)) else "partial",
-        coverage_fraction=float(np.count_nonzero(valid) / valid.size),
+        plotted_target_start_s=float(common_target[0, 3]),
+        plotted_target_end_s=float(common_target[-1, 3]),
+        coverage_status="full" if common_count == valid.size else "partial",
+        coverage_fraction=common_count / valid.size,
     )
 
 
@@ -637,69 +637,67 @@ def _plot_window_comparison(
         for index, axis_name in enumerate(_AXES):
             target_values = prepared.target_angles_deg[:, index]
             comparator_values = prepared.comparator_angles_deg[:, index]
-            target_for_fill = np.interp(
-                prepared.comparator_time_s,
-                prepared.target_time_s,
-                target_values,
-            )
+            lower = lower_bound_deg - prepared.target_anchor_offset_deg[index]
+            upper = upper_bound_deg - prepared.target_anchor_offset_deg[index]
             axes[index].plot(
-                prepared.target_time_s,
+                prepared.time_s,
                 target_values,
                 color=_TARGET_COLOR,
                 linewidth=2.2,
                 linestyle="-",
                 label=target_label,
-                marker="o" if target_values.size == 1 else None,
             )
             axes[index].plot(
-                prepared.comparator_time_s,
+                prepared.time_s,
                 comparator_values,
                 color=comparator_color,
                 linewidth=1.7,
                 linestyle="-",
                 label=_variant_label(comparator_variant),
-                marker="o" if comparator_values.size == 1 else None,
             )
             axes[index].fill_between(
-                prepared.comparator_time_s,
-                target_for_fill,
+                prepared.time_s,
+                target_values,
                 comparator_values,
                 color=comparator_color,
                 alpha=0.14,
                 linewidth=0,
             )
+            axes[index].scatter(0, 0, color="#333333", s=14, zorder=4, clip_on=False)
             axes[index].axhline(
-                upper_bound_deg,
+                upper,
                 color="#666666",
                 linewidth=1.1,
                 linestyle=(0, (2, 2)),
-                label=f"upper bound ({upper_bound_deg:g}°)",
+                label=f"analysis upper bound ({upper:.3g}° on plot)",
             )
             axes[index].axhline(
-                lower_bound_deg,
+                lower,
                 color="#999999",
                 linewidth=1.1,
                 linestyle=(0, (2, 2)),
-                label=f"lower bound ({lower_bound_deg:g}°)",
+                label=f"analysis lower bound ({lower:.3g}° on plot)",
             )
             all_values = np.concatenate(
                 [
                     target_values,
                     comparator_values,
-                    np.asarray([lower_bound_deg, upper_bound_deg]),
+                    np.asarray([lower, upper]),
                 ]
             )
             low = float(np.min(all_values))
             high = float(np.max(all_values))
             padding = max((high - low) * 0.08, 0.05)
             axes[index].set_ylim(low - padding, high + padding)
-            axes[index].set_xlim(0.0, window_duration_s)
+            axes[index].set_xlim(0.0, window_duration_s * prepared.coverage_fraction)
             axes[index].set_ylabel(f"{axis_name} angle (deg)")
-            marker = " — VIOLATION" if axis_name in violated_axes else ""
+            marker = (
+                " — ANALYSIS WINDOW VIOLATION" if axis_name in violated_axes else ""
+            )
             axes[index].set_title(f"{axis_name.upper()} axis{marker}", loc="left")
             axes[index].grid(True, color="#D9D9D9", linewidth=0.7, alpha=0.8)
             axes[index].legend(loc="best", fontsize="small")
-        axes[-1].set_xlabel("Time within target window (s)")
+        axes[-1].set_xlabel("Time since the first common sample (s)")
         figure.suptitle(f"{window_label} — With Estimated Delay Compensation")
         figure.tight_layout()
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -774,69 +772,6 @@ def _read_target_violations(
     return violations
 
 
-def _read_shifts(path: Path, target_variant: str) -> list[_Shift]:
-    shifts: list[_Shift] = []
-    try:
-        with path.open(encoding="utf-8", newline="") as csv_file:
-            reader = csv.DictReader(csv_file)
-            required = {
-                "source_file",
-                "comparator",
-                "target",
-                "estimated_shift_s",
-                "estimated_shift_ms",
-                "shift_action",
-                "correlation",
-            }
-            if reader.fieldnames is None or required - set(reader.fieldnames):
-                raise AngleExtremaError(
-                    "delay compensation CSV is missing required columns", path=path
-                )
-            for line_number, row in enumerate(reader, start=2):
-                try:
-                    shift_s = float(row["estimated_shift_s"])
-                    shift_ms = float(row["estimated_shift_ms"])
-                    correlation = float(row["correlation"])
-                except (TypeError, ValueError) as error:
-                    raise AngleExtremaError(
-                        f"delay compensation line {line_number} has invalid numbers",
-                        path=path,
-                    ) from error
-                source_file = row["source_file"]
-                comparator = row["comparator"]
-                target = row["target"]
-                action = row["shift_action"]
-                if (
-                    not source_file
-                    or not comparator
-                    or target != target_variant
-                    or action not in {"delay", "advance", "none"}
-                    or not all(
-                        math.isfinite(value)
-                        for value in (shift_s, shift_ms, correlation)
-                    )
-                ):
-                    raise AngleExtremaError(
-                        f"delay compensation line {line_number} is invalid", path=path
-                    )
-                shifts.append(
-                    _Shift(
-                        source_file=source_file,
-                        comparator=comparator,
-                        target=target,
-                        shift_s=shift_s,
-                        shift_ms=shift_ms,
-                        action=action,
-                        correlation=correlation,
-                    )
-                )
-    except (OSError, UnicodeDecodeError, csv.Error) as error:
-        raise AngleExtremaError(
-            f"could not read delay compensation CSV: {error}", path=path
-        ) from error
-    return shifts
-
-
 def _window_record(
     *,
     root: Path,
@@ -867,6 +802,8 @@ def _window_record(
         ),
         "plotted_query_start_s": _clean_float(prepared.plotted_query_start_s),
         "plotted_query_end_s": _clean_float(prepared.plotted_query_end_s),
+        "plotted_target_start_s": _clean_float(prepared.plotted_target_start_s),
+        "plotted_target_end_s": _clean_float(prepared.plotted_target_end_s),
         "coverage_status": prepared.coverage_status,
         "coverage_fraction": _clean_float(prepared.coverage_fraction),
         "plot_path": _display_path(output_path, root),
@@ -893,6 +830,8 @@ def _write_window_csv(
         "requested_query_end_s_exclusive",
         "plotted_query_start_s",
         "plotted_query_end_s",
+        "plotted_target_start_s",
+        "plotted_target_end_s",
         "coverage_status",
         "coverage_fraction",
         "plot_path",
@@ -922,13 +861,14 @@ def _write_readme(
     destination.write_text(
         f"# {window_label} comparisons\n\n"
         f"Reference: {target_label}. {selection} Each plot compares the "
-        "independently window-rebased target with one "
-        "delay-compensated diagnostic variant. Both curves are solid and start "
-        "at zero whenever the comparator covers the complete target window.\n\n"
+        "target with one delay-compensated diagnostic variant on the samples "
+        "covered by both curves. The first common sample sets time zero and "
+        "each curve's zero angle. Bound lines are translated to the plotted "
+        "origin. Violation markers refer to the original analysis window.\n\n"
         "`window_comparisons.csv` records the shared full-series tri-axis shift, "
         "the signed comparator query interval, violated axes, coverage, and plot "
-        "path. Partial boundary coverage is never extrapolated or wrapped; the "
-        "comparator begins at its first available point and is rebased there.\n",
+        "path. The plotted target and query intervals identify the common samples "
+        "retained at a source boundary.\n",
         encoding="utf-8",
     )
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
@@ -26,14 +27,31 @@ def read_filter_family(value: object, *, path: Path | None = None) -> str:
     return value
 
 
+def read_filter_raw_gyro(value: object, *, path: Path | None = None) -> bool:
+    if not isinstance(value, bool):
+        raise AngleExtremaError("filter_raw_gyro must be a boolean", path=path)
+    return value
+
+
+def filter_input(family: str, filter_raw_gyro: bool) -> str:
+    if filter_raw_gyro:
+        return "raw_gyro"
+    if family == "elliptic":
+        return "integrated_angle_differences"
+    return "integrated_angle"
+
+
 def filter_specification(
-    family: str, cutoffs_hz: tuple[float, ...]
+    family: str, cutoffs_hz: tuple[float, ...], *, filter_raw_gyro: bool = False
 ) -> dict[str, object]:
+    source = filter_input(family, filter_raw_gyro)
+    filtered_signal = "angular_velocity" if source != "integrated_angle" else source
     if family == "elliptic":
         return {
             "family": family,
             "order": _ELLIPTIC_ORDER,
-            "filtered_signal": "angular_velocity",
+            "filtered_signal": filtered_signal,
+            "input": source,
             "passband_ripple_db": _PASSBAND_RIPPLE_DB,
             "stopband_attenuation_db": _STOPBAND_ATTENUATION_DB,
             "passband_edges_hz": list(cutoffs_hz),
@@ -44,19 +62,29 @@ def filter_specification(
     return {
         "family": family,
         "order": 4,
-        "filtered_signal": "integrated_angle",
+        "filtered_signal": filtered_signal,
+        "input": source,
         "cutoffs_hz": list(cutoffs_hz),
     }
 
 
-def comparison_reference_label(family: str, cutoff_hz: float) -> str:
+def comparison_reference_label(
+    family: str, cutoff_hz: float, *, filter_raw_gyro: bool = False
+) -> str:
     if family == "elliptic":
         return f"Elliptic reference ({cutoff_hz:g} Hz)"
+    if filter_raw_gyro:
+        return f"Butterworth reference ({cutoff_hz:g} Hz)"
     return f"Target Integrated Angle ({cutoff_hz:g} Hz)"
 
 
 def filter_angle_rows(
-    rows: FloatArray, sample_interval_s: float, cutoff_hz: float, family: str
+    rows: FloatArray,
+    sample_interval_s: float,
+    cutoff_hz: float,
+    family: str,
+    *,
+    raw_angular_velocity_rad_s: FloatArray | None = None,
 ) -> FloatArray:
     sampling_hz = 1.0 / sample_interval_s
     nyquist_hz = sampling_hz / 2
@@ -93,19 +121,25 @@ def filter_angle_rows(
             fs=sampling_hz,
             output="sos",
         )
+    else:
+        sections = signal.butter(
+            4, cutoff_hz, btype="lowpass", fs=sampling_hz, output="sos"
+        )
+
+    filtered_rows = rows.copy()
+    if raw_angular_velocity_rad_s is not None:
+        filtered_rate = _filter_axes(raw_angular_velocity_rad_s, sections)
+        filtered_rows[1:, :3] = rows[0, :3] + np.cumsum(
+            filtered_rate * (180.0 / math.pi) * sample_interval_s, axis=0
+        )
+    elif family == "elliptic":
         # Preprocessing integrates one fixed-step angular velocity per increment.
         angular_velocity = np.diff(rows[:, :3], axis=0) / sample_interval_s
-        filtered_rows = rows.copy()
         filtered_rows[1:, :3] = rows[0, :3] + np.cumsum(
             _filter_axes(angular_velocity, sections) * sample_interval_s, axis=0
         )
-        return filtered_rows
-
-    sections = signal.butter(
-        4, cutoff_hz, btype="lowpass", fs=sampling_hz, output="sos"
-    )
-    filtered_rows = rows.copy()
-    filtered_rows[:, :3] = _filter_axes(rows[:, :3], sections)
+    else:
+        filtered_rows[:, :3] = _filter_axes(rows[:, :3], sections)
     return filtered_rows
 
 

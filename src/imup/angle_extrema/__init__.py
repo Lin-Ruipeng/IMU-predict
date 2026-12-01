@@ -20,6 +20,11 @@ from imup.angle_extrema.core import (
     load_select_config,
     select_representative_files,
 )
+from imup.angle_extrema.filter_comparison import (
+    FilterComparisonConfig,
+    load_filter_comparison_config,
+    run_filter_comparison,
+)
 from imup.angle_extrema.violation_comparison import (
     ViolationComparisonConfig,
     ViolationComparisonDiagnostic,
@@ -36,6 +41,7 @@ __all__ = [
     "AngleExtremaError",
     "ComparisonConfig",
     "ComparisonRunResult",
+    "FilterComparisonConfig",
     "SelectConfig",
     "SelectionDetail",
     "SelectionResult",
@@ -45,10 +51,12 @@ __all__ = [
     "ViolationComparisonRunResult",
     "load_analysis_config",
     "load_comparison_config",
+    "load_filter_comparison_config",
     "load_select_config",
     "load_violation_comparison_config",
     "run_extrema_analysis",
     "run_angle_comparison",
+    "run_filter_comparison",
     "run_violation_comparison",
     "run_window_comparison",
     "select_representative_files",

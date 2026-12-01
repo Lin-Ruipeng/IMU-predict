@@ -22,8 +22,10 @@ from imup.angle_extrema.filtering import (
     filter_angle_rows,
     filter_specification,
     read_filter_family,
+    read_filter_raw_gyro,
 )
-from imup.preprocessing import find_repository_root
+from imup.preprocessing import PreprocessingError, find_repository_root
+from imup.preprocessing.core import _integrate_gyro, _parse_gyro
 
 FloatArray = npt.NDArray[np.float64]
 
@@ -40,6 +42,7 @@ _ALLOWED_CONFIG_KEYS = frozenset(
         "upper_bound_deg",
         "cutoff_frequencies_hz",
         "filter_family",
+        "filter_raw_gyro",
         "violation_plot_input_paths",
         "save_filtered_csv",
         "allow_external_input",
@@ -64,6 +67,7 @@ class AnalysisConfig:
     allow_external_input: bool = False
     force: bool = False
     filter_family: str = DEFAULT_FILTER_FAMILY
+    filter_raw_gyro: bool = False
 
 
 @dataclass(frozen=True)
@@ -173,6 +177,9 @@ def load_analysis_config(
         filter_family=read_filter_family(
             values.get("filter_family", DEFAULT_FILTER_FAMILY), path=resolved_path
         ),
+        filter_raw_gyro=read_filter_raw_gyro(
+            values.get("filter_raw_gyro", False), path=resolved_path
+        ),
         violation_plot_input_paths=violation_paths,
         save_filtered_csv=_boolean(
             values.get("save_filtered_csv", True),
@@ -223,6 +230,14 @@ def run_extrema_analysis(
         for source in input_files:
             try:
                 data = _read_angle_data(source)
+                raw_angular_velocity = None
+                filter_interval = data.sample_interval_s
+                if config.filter_raw_gyro and config.cutoff_frequencies_hz:
+                    raw_angular_velocity, filter_interval, diagnostic = (
+                        _read_matching_gyro(source, data, root)
+                    )
+                    if diagnostic is not None:
+                        warnings.append(diagnostic)
                 source_output = _source_output_dir(source, temporary_dir, root)
                 _plot_raw_series(
                     source_output / "raw_series.png",
@@ -266,9 +281,10 @@ def run_extrema_analysis(
                         filtered = _AngleData(
                             rows=filter_angle_rows(
                                 data.rows,
-                                data.sample_interval_s,
+                                filter_interval,
                                 cutoff_hz,
                                 config.filter_family,
+                                raw_angular_velocity_rad_s=raw_angular_velocity,
                             ),
                             sample_interval_s=data.sample_interval_s,
                         )
@@ -301,7 +317,12 @@ def run_extrema_analysis(
                             config=config,
                         )
                 processed.append(source)
-            except (AngleExtremaError, OSError, ValueError) as error:
+            except (
+                AngleExtremaError,
+                PreprocessingError,
+                OSError,
+                ValueError,
+            ) as error:
                 failures.append(
                     AnalysisDiagnostic(
                         path=getattr(error, "path", None) or source,
@@ -312,7 +333,9 @@ def run_extrema_analysis(
         results = {
             "run_status": "failed" if failures else "succeeded",
             "filter": filter_specification(
-                config.filter_family, config.cutoff_frequencies_hz
+                config.filter_family,
+                config.cutoff_frequencies_hz,
+                filter_raw_gyro=config.filter_raw_gyro,
             ),
             "summaries": summaries,
             "violations": violations,
@@ -351,6 +374,7 @@ def run_extrema_analysis(
 
 def _validate_config(config: AnalysisConfig) -> None:
     read_filter_family(config.filter_family)
+    read_filter_raw_gyro(config.filter_raw_gyro)
     if not _RUN_NAME.fullmatch(config.run_name):
         raise AngleExtremaError(
             "run_name must start with an ASCII letter or number and may then "
@@ -468,6 +492,39 @@ def _resolve_plot_inputs(
             f"violation_plot_input_paths are not analyzed input files: {rendered}"
         )
     return requested
+
+
+def _read_matching_gyro(
+    source: Path, data: _AngleData, root: Path
+) -> tuple[FloatArray, float, AnalysisDiagnostic | None]:
+    preprocessing_root = (root / "outputs" / "preprocessing").resolve()
+    if not source.is_relative_to(preprocessing_root):
+        raise AngleExtremaError(
+            "raw gyro filtering requires an angle input under outputs/preprocessing",
+            path=source,
+        )
+    relative = source.relative_to(preprocessing_root)
+    gyro_path = (
+        root
+        / "data"
+        / relative.with_name(relative.name.removesuffix(_ANGLE_SUFFIX) + "gyro.csv")
+    )
+    parsed = _parse_gyro(gyro_path)
+    original = _integrate_gyro(parsed)
+    if not np.array_equal(data.rows, original.rows):
+        raise AngleExtremaError(
+            f"raw gyro does not reproduce the unfiltered angle input {source}",
+            path=gyro_path,
+        )
+    diagnostic = None
+    if original.unstable:
+        diagnostic = AnalysisDiagnostic(
+            gyro_path,
+            f"{original.fraction_over_ten_percent:.6%} of gyro sample intervals "
+            "differ from the median by more than 10%; maximum interval is "
+            f"{original.max_interval_ratio:.6g} times the median",
+        )
+    return parsed.angular_velocity, original.sample_interval_seconds, diagnostic
 
 
 def _read_angle_data(source: Path) -> _AngleData:
@@ -782,6 +839,7 @@ def _normalized_config(config: AnalysisConfig, root: Path) -> dict[str, object]:
         "upper_bound_deg": config.upper_bound_deg,
         "cutoff_frequencies_hz": list(config.cutoff_frequencies_hz),
         "filter_family": config.filter_family,
+        "filter_raw_gyro": config.filter_raw_gyro,
         "violation_plot_input_paths": [
             _display_path(path, root) for path in config.violation_plot_input_paths
         ],
