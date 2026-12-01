@@ -9,14 +9,17 @@ from imup.angle_extrema import (
     AnalysisConfig,
     AngleExtremaError,
     ComparisonConfig,
+    FilterComparisonConfig,
     SelectConfig,
     ViolationComparisonConfig,
     load_analysis_config,
     load_comparison_config,
+    load_filter_comparison_config,
     load_select_config,
     load_violation_comparison_config,
     run_angle_comparison,
     run_extrema_analysis,
+    run_filter_comparison,
     run_violation_comparison,
     run_window_comparison,
     select_representative_files,
@@ -221,6 +224,24 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=None,
         help="atomically replace an existing comparison output",
+    )
+
+    filter_compare = extrema_subparsers.add_parser(
+        "compare-filters",
+        help="compare cutoff error distributions on common samples",
+    )
+    filter_compare_source = filter_compare.add_mutually_exclusive_group(required=True)
+    filter_compare_source.add_argument("--config", type=Path)
+    filter_compare_source.add_argument(
+        "--comparison-name", help="paired output identifier"
+    )
+    filter_compare.add_argument("--butterworth-comparison-name")
+    filter_compare.add_argument("--elliptic-comparison-name")
+    filter_compare.add_argument(
+        "--force",
+        action="store_true",
+        default=None,
+        help="replace an existing paired comparison with the same name",
     )
 
     for command, windows in (
@@ -500,6 +521,48 @@ def _run_extrema_comparison(
     return result.exit_code
 
 
+def _run_filter_comparison(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> int:
+    root = find_repository_root()
+    if args.config is not None:
+        if any(
+            value is not None
+            for value in (
+                args.butterworth_comparison_name,
+                args.elliptic_comparison_name,
+                args.force,
+            )
+        ):
+            parser.error("--config cannot be combined with filter comparison overrides")
+        config = load_filter_comparison_config(args.config, repository_root=root)
+    else:
+        if (
+            args.butterworth_comparison_name is None
+            or args.elliptic_comparison_name is None
+        ):
+            parser.error(
+                "--butterworth-comparison-name and --elliptic-comparison-name "
+                "are required without --config"
+            )
+        config = FilterComparisonConfig(
+            comparison_name=args.comparison_name,
+            butterworth_comparison_name=args.butterworth_comparison_name,
+            elliptic_comparison_name=args.elliptic_comparison_name,
+            force=bool(args.force),
+        )
+    result = run_filter_comparison(config, repository_root=root)
+    for failure in result.failures:
+        _print_diagnostic("ERROR", failure.path, failure.message)
+    _print_diagnostic("INFO", result.output_dir, "published paired filter comparison")
+    print(
+        f"SUMMARY: processed={result.processed_sources} comparisons={result.comparisons} "
+        f"failed={len(result.failures)} warnings={len(result.warnings)}",
+        file=sys.stderr,
+    )
+    return result.exit_code
+
+
 def _run_window_comparison(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
@@ -560,6 +623,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_extrema_analysis(args, parser)
         if args.command == "extrema" and args.extrema_command == "compare":
             return _run_extrema_comparison(args, parser)
+        if args.command == "extrema" and args.extrema_command == "compare-filters":
+            return _run_filter_comparison(args, parser)
         if args.command == "extrema" and args.extrema_command in (
             "compare-violations",
             "compare-windows",

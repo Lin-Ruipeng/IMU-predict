@@ -97,6 +97,17 @@ class _AngleData:
 
 
 @dataclass(frozen=True)
+class _Shift:
+    source_file: str
+    comparator: str
+    target: str
+    shift_s: float
+    shift_ms: float
+    action: str
+    correlation: float
+
+
+@dataclass(frozen=True)
 class _AbsoluteErrorSeries:
     comparator: str
     target_elapsed_s: FloatArray
@@ -789,6 +800,69 @@ def _normalized_config(config: ComparisonConfig) -> dict[str, object]:
         "error_ecdf_percentile_guides": config.error_ecdf_percentile_guides,
         "force": config.force,
     }
+
+
+def _read_shifts(path: Path, target_variant: str) -> list[_Shift]:
+    shifts: list[_Shift] = []
+    try:
+        with path.open(encoding="utf-8", newline="") as csv_file:
+            reader = csv.DictReader(csv_file)
+            required = {
+                "source_file",
+                "comparator",
+                "target",
+                "estimated_shift_s",
+                "estimated_shift_ms",
+                "shift_action",
+                "correlation",
+            }
+            if reader.fieldnames is None or required - set(reader.fieldnames):
+                raise AngleExtremaError(
+                    "delay compensation CSV is missing required columns", path=path
+                )
+            for line_number, row in enumerate(reader, start=2):
+                try:
+                    shift_s = float(row["estimated_shift_s"])
+                    shift_ms = float(row["estimated_shift_ms"])
+                    correlation = float(row["correlation"])
+                except (TypeError, ValueError) as error:
+                    raise AngleExtremaError(
+                        f"delay compensation line {line_number} has invalid numbers",
+                        path=path,
+                    ) from error
+                source_file = row["source_file"]
+                comparator = row["comparator"]
+                target = row["target"]
+                action = row["shift_action"]
+                if (
+                    not source_file
+                    or not comparator
+                    or target != target_variant
+                    or action not in {"delay", "advance", "none"}
+                    or not all(
+                        math.isfinite(value)
+                        for value in (shift_s, shift_ms, correlation)
+                    )
+                ):
+                    raise AngleExtremaError(
+                        f"delay compensation line {line_number} is invalid", path=path
+                    )
+                shifts.append(
+                    _Shift(
+                        source_file=source_file,
+                        comparator=comparator,
+                        target=target,
+                        shift_s=shift_s,
+                        shift_ms=shift_ms,
+                        action=action,
+                        correlation=correlation,
+                    )
+                )
+    except (OSError, UnicodeDecodeError, csv.Error) as error:
+        raise AngleExtremaError(
+            f"could not read delay compensation CSV: {error}", path=path
+        ) from error
+    return shifts
 
 
 def _write_compensation_csv(
