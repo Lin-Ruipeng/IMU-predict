@@ -148,6 +148,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="causal low-pass filter family (default: butterworth)",
     )
     run_parser.add_argument(
+        "--filter-raw-gyro",
+        action="store_true",
+        default=None,
+        help="filter matching original gyro samples before integrating",
+    )
+    run_parser.add_argument(
         "--violation-plot-input-paths",
         nargs="*",
         type=Path,
@@ -392,6 +398,7 @@ def _run_extrema_analysis(
         "upper_bound_deg",
         "cutoff_frequencies_hz",
         "filter_family",
+        "filter_raw_gyro",
         "violation_plot_input_paths",
         "save_filtered_csv",
         "allow_external_input",
@@ -425,6 +432,7 @@ def _run_extrema_analysis(
                 else tuple(args.cutoff_frequencies_hz)
             ),
             filter_family=args.filter_family or DEFAULT_FILTER_FAMILY,
+            filter_raw_gyro=bool(args.filter_raw_gyro),
             violation_plot_input_paths=(
                 ()
                 if args.violation_plot_input_paths is None

@@ -66,6 +66,7 @@ A formal run configuration contains every effective parameter:
   "upper_bound_deg": 1.0,
   "cutoff_frequencies_hz": [11.0, 9.0, 7.0, 5.0, 3.0],
   "filter_family": "butterworth",
+  "filter_raw_gyro": false,
   "violation_plot_input_paths": [],
   "save_filtered_csv": true,
   "allow_external_input": false,
@@ -143,6 +144,21 @@ cutoffs are diagnostic variants. See
 [`filter-delay-report.md`](filter-delay-report.md) for measured delay ranges and
 the estimated alignment contract.
 
+### Filter original gyroscope samples
+
+Pass `--filter-raw-gyro` or set `"filter_raw_gyro": true` to filter angular
+velocity before integration with either filter family. Each selected
+`outputs/preprocessing/...integrated_angle.csv` is paired with its original
+`data/...gyro.csv` using the relative directory and recording name. The
+command checks that the original samples reproduce the supplied unfiltered
+angle and time grid. It reports a missing or mismatched recording as a failure.
+
+The command applies each cutoff to the complete original angular velocity
+from the matching gyroscope recording. It uses preprocessing's retained rows
+and fixed sample interval, then integrates the filtered velocity on the
+original angle time grid. The output retains the unfiltered integrated angle
+as the raw comparator. The analysis results identify the filter input.
+
 ### Elliptic experiment
 
 Set `filter_family: "elliptic"` or pass `--filter-family elliptic`.
@@ -163,15 +179,15 @@ In elliptic mode, the values in `cutoff_frequencies_hz` are passband edges.
 Both edges must fall below Nyquist. Each source and frequency must meet the
 design constraints at order seven.
 
-The elliptic path differentiates the preprocessed angle by taking adjacent
+Without `--filter-raw-gyro`, the elliptic path differentiates the preprocessed angle by taking adjacent
 differences and dividing by the fixed sample interval. This recovers the
 angular velocity used by the [preprocessing integration](../preprocessing/data-format.md).
 It filters that complete velocity sequence, then integrates with the original
-first angle and time grid. This follows the order shown in the screenshot.
-The Butterworth path applies its filter after integration. Windows in both
-paths share the state carried through the full source.
+first angle and time grid. Windows share the state carried through the full
+source. The default Butterworth path applies its filter after integration.
 
-For the q50 experiment, use the selected input CSVs from the q50 selection,
+For the q50 experiment, set `filter_raw_gyro: true` for both families. Use
+the selected input CSVs from the q50 selection,
 `window_duration_s: 5`, `stride_duration_s: 5`, bounds of ±0.1°, cutoffs
 `[11, 9, 7, 6, 5, 4, 3]`, and `save_filtered_csv: true`.
 Use the 11 Hz elliptic result as the experiment reference. The prediction
@@ -396,14 +412,14 @@ q50 elliptic run. The first command also produces 17 ECDFs with percentile guide
 
 ```bash
 uv run imup extrema compare \
-  --analysis-run-name q50-elliptic-5s \
-  --comparison-name q50-elliptic-5s-target-angle \
+  --analysis-run-name q50-elliptic-raw-gyro-5s \
+  --comparison-name q50-elliptic-raw-gyro-5s-target-angle \
   --target-cutoff-hz 11 \
   --comparison-cutoff-frequencies-hz 3 4 5 6 7 9 \
   --include-raw --error-ecdf --error-ecdf-percentile-guides
 uv run imup extrema compare-windows \
-  --analysis-run-name q50-elliptic-5s \
-  --comparison-name q50-elliptic-5s-target-angle
+  --analysis-run-name q50-elliptic-raw-gyro-5s \
+  --comparison-name q50-elliptic-raw-gyro-5s-target-angle
 ```
 
 Pass the following JSON object through `compare-windows --config <path>`
@@ -411,8 +427,8 @@ instead of the named arguments:
 
 ```json
 {
-  "comparison_name": "q50-elliptic-5s-target-angle",
-  "analysis_run_name": "q50-elliptic-5s",
+  "comparison_name": "q50-elliptic-raw-gyro-5s-target-angle",
+  "analysis_run_name": "q50-elliptic-raw-gyro-5s",
   "force": false
 }
 ```
@@ -426,23 +442,24 @@ results, `window_comparisons.csv` index, and `sources/` images. Explicit
 Run `extrema compare` once for each method with its own 11 Hz reference.
 For q50, use the same 17 inputs and the diagnostic cutoffs
 `[3, 4, 5, 6, 7, 9]` with raw included. The two commands with
-`--error-ecdf` produce separate within-method ECDF sets. Butterworth filters
-after integration and elliptic filters angular velocity before integration.
+`--error-ecdf` produce separate within-method ECDF sets. Both q50 runs use
+`--filter-raw-gyro` so that they filter original gyroscope samples before
+integrating.
 
 ```bash
 uv run imup extrema compare-filters \
-  --comparison-name q50-butterworth-vs-elliptic \
-  --butterworth-comparison-name q50-butterworth-5s-target-angle \
-  --elliptic-comparison-name q50-elliptic-5s-target-angle
+  --comparison-name q50-raw-gyro-butterworth-vs-elliptic \
+  --butterworth-comparison-name q50-butterworth-raw-gyro-5s-target-angle \
+  --elliptic-comparison-name q50-elliptic-raw-gyro-5s-target-angle
 ```
 
 The equivalent `--config <path>` takes this object:
 
 ```json
 {
-  "comparison_name": "q50-butterworth-vs-elliptic",
-  "butterworth_comparison_name": "q50-butterworth-5s-target-angle",
-  "elliptic_comparison_name": "q50-elliptic-5s-target-angle",
+  "comparison_name": "q50-raw-gyro-butterworth-vs-elliptic",
+  "butterworth_comparison_name": "q50-butterworth-raw-gyro-5s-target-angle",
+  "elliptic_comparison_name": "q50-elliptic-raw-gyro-5s-target-angle",
   "force": false
 }
 ```

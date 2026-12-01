@@ -33,7 +33,12 @@ from imup.angle_extrema.comparison import (
     load_comparison_config,
 )
 from imup.angle_extrema.core import AngleExtremaError, read_json_object
-from imup.angle_extrema.filtering import DEFAULT_FILTER_FAMILY, read_filter_family
+from imup.angle_extrema.filtering import (
+    DEFAULT_FILTER_FAMILY,
+    filter_input,
+    read_filter_family,
+    read_filter_raw_gyro,
+)
 from imup.preprocessing import find_repository_root
 
 _TARGET = "lowpass_11hz"
@@ -53,6 +58,7 @@ class FilterComparisonConfig:
 @dataclass(frozen=True)
 class _Method:
     run_dir: Path
+    filter_input: str
     sources: dict[str, Path]
     variants: tuple[str, ...]
     shifts: dict[tuple[str, str], float]
@@ -237,6 +243,8 @@ def run_filter_comparison(
         )
         (temporary / "README.md").write_text(
             "# Paired comparison of filter workflows\n\n"
+            f"Filter inputs: Butterworth = {butterworth.filter_input}, "
+            f"elliptic = {elliptic.filter_input}.\n\n"
             "Both workflows use their own 11 Hz reference and their saved shifts. "
             "For each recording and variant, the four curves are rebased at the "
             "first sample they share after delay compensation.\n\n"
@@ -253,6 +261,10 @@ def run_filter_comparison(
                 "status": "failed" if failures else "succeeded",
                 "processed_sources": processed_sources,
                 "comparisons": len(paired_intervals),
+                "filter_inputs": {
+                    "butterworth": butterworth.filter_input,
+                    "elliptic": elliptic.filter_input,
+                },
                 "failures": [
                     {
                         "path": _display_path(item.path, root) if item.path else None,
@@ -281,10 +293,8 @@ def _load_method(root: Path, base: Path, name: str, family: str) -> _Method:
             path=config_path,
         )
     results_path = comparison_dir / "comparison_results.json"
-    if (
-        read_json_object(results_path, "comparison results").get("status")
-        != "succeeded"
-    ):
+    results = read_json_object(results_path, "comparison results")
+    if results.get("status") != "succeeded":
         raise AngleExtremaError(
             "the input comparison must have succeeded", path=results_path
         )
@@ -298,6 +308,17 @@ def _load_method(root: Path, base: Path, name: str, family: str) -> _Method:
         != family
     ):
         raise AngleExtremaError(f"expected a {family} run", path=analysis_path)
+    source_type = filter_input(
+        family,
+        read_filter_raw_gyro(
+            analysis.get("filter_raw_gyro", False), path=analysis_path
+        ),
+    )
+    if results.get("filter_input", source_type) != source_type:
+        raise AngleExtremaError(
+            "saved delays use a different filter input; rerun the source comparison",
+            path=results_path,
+        )
     sources = {
         _display_path(source, root): source
         for source in _analysis_sources(analysis_path, analysis, root)
@@ -321,7 +342,7 @@ def _load_method(root: Path, base: Path, name: str, family: str) -> _Method:
         raise AngleExtremaError(
             "expected one saved shift per source and comparator", path=delay_path
         )
-    return _Method(run_dir, sources, variants, shifts)
+    return _Method(run_dir, source_type, sources, variants, shifts)
 
 
 def _load_pair(left_path: Path, right_path: Path) -> tuple[FloatArray, FloatArray]:

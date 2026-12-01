@@ -39,6 +39,7 @@ from imup.angle_extrema.filtering import (
     DEFAULT_FILTER_FAMILY,
     comparison_reference_label,
     read_filter_family,
+    read_filter_raw_gyro,
 )
 from imup.preprocessing import find_repository_root
 
@@ -263,7 +264,11 @@ def _run_window_comparison(
         path=analysis_config_path,
     )
     target_label = comparison_reference_label(
-        filter_family, comparison_config.target_cutoff_hz
+        filter_family,
+        comparison_config.target_cutoff_hz,
+        filter_raw_gyro=read_filter_raw_gyro(
+            analysis_config.get("filter_raw_gyro", False), path=analysis_config_path
+        ),
     )
     lower_bound = _number(analysis_config, "lower_bound_deg", analysis_config_path)
     upper_bound = _number(analysis_config, "upper_bound_deg", analysis_config_path)
